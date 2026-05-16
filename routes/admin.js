@@ -48,26 +48,84 @@ router.post('/customers', requireAdmin, async (req, res) => {
 router.get('/customers', requireAdmin, async (req, res) => {
   try {
     const { service_type } = req.query;
-    let query = "SELECT id, name, email, phone, service_type, address, city, user_id, created_at FROM users WHERE role = 'customer'";
+    let query = `
+      WITH prod AS (
+        SELECT customer_id, SUM(price * quantity) AS total_products
+        FROM customer_products
+        GROUP BY customer_id
+      ), sub AS (
+        SELECT customer_id, SUM(amount) AS total_subscriptions
+        FROM customer_subscriptions
+        GROUP BY customer_id
+      ), pay AS (
+        SELECT customer_id, SUM(amount) AS total_paid
+        FROM payments
+        GROUP BY customer_id
+      )
+      SELECT u.id, u.name, u.email, u.phone, u.service_type, u.address, u.city, u.user_id, u.created_at,
+             COALESCE(prod.total_products,0) + COALESCE(sub.total_subscriptions,0) AS total_amount,
+             COALESCE(pay.total_paid,0) AS paid_amount,
+             (COALESCE(prod.total_products,0) + COALESCE(sub.total_subscriptions,0) - COALESCE(pay.total_paid,0)) AS balance_amount
+      FROM users u
+      LEFT JOIN prod ON prod.customer_id = u.id
+      LEFT JOIN sub ON sub.customer_id = u.id
+      LEFT JOIN pay ON pay.customer_id = u.id
+      WHERE u.role = 'customer'
+    `;
     const params = [];
     
     if (service_type) {
       if (service_type === 'Broadband' || service_type === 'CC Camera') {
-        query += " AND (service_type = $1 OR service_type = 'Both')";
+        query += " AND (u.service_type = $1 OR u.service_type = 'Both')";
         params.push(service_type);
       } else {
-        query += " AND service_type = $1";
+        query += " AND u.service_type = $1";
         params.push(service_type);
       }
     }
     
-    query += " ORDER BY created_at DESC";
+    query += " ORDER BY u.created_at DESC";
     const result = await pool.query(query, params);
     res.json(result.rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
+
+// Get single customer summary (with balance)
+router.get('/customers/:id', requireAdmin, async (req, res) => {
+  try {
+    const query = `
+      SELECT u.id, u.name, u.email, u.phone, u.service_type, u.address, u.city, u.user_id, u.created_at,
+             (COALESCE(cp.total_products, 0) + COALESCE(cs.total_subscriptions, 0))::numeric(10,2) AS total_amount,
+             COALESCE(p.total_paid, 0)::numeric(10,2) AS paid_amount,
+             (COALESCE(cp.total_products, 0) + COALESCE(cs.total_subscriptions, 0) - COALESCE(p.total_paid, 0))::numeric(10,2) AS balance_amount
+      FROM users u
+      LEFT JOIN (
+        SELECT customer_id, SUM(price * quantity) AS total_products
+        FROM customer_products
+        GROUP BY customer_id
+      ) cp ON cp.customer_id = u.id
+      LEFT JOIN (
+        SELECT customer_id, SUM(amount) AS total_subscriptions
+        FROM customer_subscriptions
+        GROUP BY customer_id
+      ) cs ON cs.customer_id = u.id
+      LEFT JOIN (
+        SELECT customer_id, SUM(amount) AS total_paid
+        FROM payments
+        GROUP BY customer_id
+      ) p ON p.customer_id = u.id
+      WHERE u.id = $1 AND u.role = 'customer'
+    `;
+    const result = await pool.query(query, [req.params.id]);
+    if (!result.rows.length) return res.status(404).json({ error: 'Customer not found' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 
 // Delete customer
 router.delete('/customers/:id', requireAdmin, async (req, res) => {
@@ -88,7 +146,7 @@ router.get('/customers/me', async (req, res) => {
     const [userRes, productsRes, complaintsRes, subscriptionsRes] = await Promise.all([
       pool.query('SELECT id, name, email, phone, service_type, address, city, user_id, created_at FROM users WHERE id=$1', [payload.id]),
       pool.query(
-        `SELECT cp.id, p.name AS product_name, p.description, cp.quantity, cp.price, (cp.quantity*cp.price) AS total, cp.created_at
+        `SELECT cp.id, p.name AS product_name, p.description, cp.quantity, cp.price, (cp.quantity*cp.price) AS total, cp.created_at, cp.serial_number, cp.vendor_code
          FROM customer_products cp JOIN products p ON p.id=cp.product_id WHERE cp.customer_id=$1 ORDER BY cp.created_at DESC`,
         [payload.id]
       ),
@@ -136,27 +194,19 @@ router.get('/products', requireAdmin, async (req, res) => {
 
 router.post('/customers/:customerId/products', requireAdmin, async (req, res) => {
   const customerId = parseInt(req.params.customerId, 10);
-  const { productId, quantity, price } = req.body;
-  if (!customerId || !productId || !quantity) {
-    return res.status(400).json({ error: 'Customer, product, and quantity are required' });
-  }
+  const { productId, quantity = 1, price, serialNumber, vendorCode } = req.body;
 
   try {
-    const customer = await pool.query('SELECT id FROM users WHERE id = $1 AND role = $2', [customerId, 'customer']);
-    if (!customer.rows.length) {
-      return res.status(404).json({ error: 'Customer not found' });
-    }
-
-    const product = await pool.query('SELECT id, price FROM products WHERE id = $1', [productId]);
-    if (!product.rows.length) {
+    const product = await pool.query('SELECT price FROM products WHERE id = $1', [productId]);
+    if (product.rows.length === 0) {
       return res.status(404).json({ error: 'Product not found' });
     }
 
     const finalPrice = price !== undefined ? price : product.rows[0].price;
     
     const result = await pool.query(
-      'INSERT INTO customer_products (customer_id, product_id, quantity, price) VALUES ($1, $2, $3, $4) RETURNING id, customer_id, product_id, quantity, price, created_at',
-      [customerId, productId, quantity, finalPrice]
+      'INSERT INTO customer_products (customer_id, product_id, quantity, price, serial_number, vendor_code) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, customer_id, product_id, quantity, price, serial_number, vendor_code, created_at',
+      [customerId, productId, quantity, finalPrice, serialNumber, vendorCode]
     );
     res.status(201).json(result.rows[0]);
   } catch (err) {
@@ -171,7 +221,7 @@ router.get('/customers/:customerId/products', requireAdmin, async (req, res) => 
   try {
     const result = await pool.query(
       `SELECT cp.id, cp.customer_id, cp.product_id, p.name AS product_name, p.description AS product_description,
-              cp.quantity, cp.price, (cp.quantity * cp.price) AS total_amount, cp.created_at
+              cp.quantity, cp.price, (cp.quantity * cp.price) AS total_amount, cp.created_at, cp.serial_number, cp.vendor_code
        FROM customer_products cp
        JOIN products p ON p.id = cp.product_id
        WHERE cp.customer_id = $1
@@ -212,6 +262,20 @@ router.post('/customers/:customerId/payments', requireAdmin, async (req, res) =>
       [customerId, amount, note || null]
     );
     res.status(201).json(result.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/customers/:customerId/payments', requireAdmin, async (req, res) => {
+  const customerId = parseInt(req.params.customerId, 10);
+  if (!customerId) return res.status(400).json({ error: 'Invalid customer ID' });
+  try {
+    const result = await pool.query(
+      'SELECT id, amount, note, paid_at AS created_at FROM payments WHERE customer_id = $1 ORDER BY paid_at DESC',
+      [customerId]
+    );
+    res.json(result.rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -260,6 +324,52 @@ router.get('/dashboard', requireAdmin, async (req, res) => {
       totalAssigned: totalAssignedResult.rows[0].total_assigned,
       balances: balancesResult.rows,
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/payments-summary', requireAdmin, async (req, res) => {
+  try {
+    const query = `
+      SELECT u.id AS id,
+             u.name AS "customerName",
+             u.phone AS mobile,
+             u.city,
+             u.service_type AS service,
+             COALESCE(cp.total_products, 0)::numeric(10,2) + COALESCE(cs.total_subscriptions, 0)::numeric(10,2) AS "totalAmount",
+             COALESCE(p.total_paid, 0)::numeric(10,2) AS "paidAmount",
+             (COALESCE(cp.total_products, 0) + COALESCE(cs.total_subscriptions, 0) - COALESCE(p.total_paid, 0))::numeric(10,2) AS "balanceAmount",
+             COALESCE(p.history, '[]'::json) AS "paymentHistory"
+      FROM users u
+      LEFT JOIN (
+        SELECT customer_id, SUM(price * quantity) AS total_products
+        FROM customer_products
+        GROUP BY customer_id
+      ) cp ON cp.customer_id = u.id
+      LEFT JOIN (
+        SELECT customer_id, SUM(amount) AS total_subscriptions
+        FROM customer_subscriptions
+        GROUP BY customer_id
+      ) cs ON cs.customer_id = u.id
+      LEFT JOIN (
+        SELECT customer_id, SUM(amount) AS total_paid,
+               json_agg(
+                 json_build_object(
+                   'id', id,
+                   'amount', amount,
+                   'method', COALESCE(note, 'Cash'),
+                   'date', TO_CHAR(paid_at, 'YYYY-MM-DD')
+                 ) ORDER BY paid_at ASC
+               ) AS history
+        FROM payments
+        GROUP BY customer_id
+      ) p ON p.customer_id = u.id
+      WHERE u.role = 'customer'
+      ORDER BY u.created_at DESC
+    `;
+    const result = await pool.query(query);
+    res.json(result.rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
