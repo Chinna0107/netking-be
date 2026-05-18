@@ -93,6 +93,33 @@ router.get('/customers', requireAdmin, async (req, res) => {
 });
 
 // Get single customer summary (with balance)
+// Customer self-profile (used by customer panel)
+router.get('/customers/me', async (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) return res.status(401).json({ error: 'Token required' });
+  try {
+    const payload = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
+    const [userRes, productsRes, complaintsRes, subscriptionsRes] = await Promise.all([
+      pool.query('SELECT id, name, email, phone, service_type, address, city, user_id, created_at FROM users WHERE id=$1', [payload.id]),
+      pool.query(
+        `SELECT cp.id, p.name AS product_name, p.description, cp.quantity, cp.price, (cp.quantity*cp.price) AS total, cp.created_at, cp.serial_number, cp.vendor_code
+         FROM customer_products cp JOIN products p ON p.id=cp.product_id WHERE cp.customer_id=$1 ORDER BY cp.created_at DESC`,
+        [payload.id]
+      ),
+      pool.query('SELECT * FROM complaints WHERE customer_id=$1 ORDER BY created_at DESC', [payload.id]),
+      pool.query('SELECT * FROM customer_subscriptions WHERE customer_id=$1 ORDER BY created_at DESC', [payload.id]),
+    ]);
+    res.json({
+      ...userRes.rows[0],
+      products: productsRes.rows,
+      complaints: complaintsRes.rows,
+      subscriptions: subscriptionsRes.rows
+    });
+  } catch (err) {
+    res.status(401).json({ error: 'Invalid token' });
+  }
+});
+
 router.get('/customers/:id', requireAdmin, async (req, res) => {
   try {
     const query = `
@@ -126,6 +153,30 @@ router.get('/customers/:id', requireAdmin, async (req, res) => {
   }
 });
 
+// Update customer password
+router.put('/customers/:customerId/password', requireAdmin, async (req, res) => {
+  const { customerId } = req.params;
+  const { password } = req.body;
+  if (!password) {
+    return res.status(400).json({ error: 'Password is required' });
+  }
+  try {
+    const hash = bcrypt.hashSync(password, 10);
+    const result = await pool.query(
+      'UPDATE users SET password = $1 WHERE id = $2 AND role = $3 RETURNING id',
+      [hash, customerId, 'customer']
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'Customer not found' });
+    }
+    res.json({ message: 'Password updated successfully' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+
+
 
 // Delete customer
 router.delete('/customers/:id', requireAdmin, async (req, res) => {
@@ -137,32 +188,7 @@ router.delete('/customers/:id', requireAdmin, async (req, res) => {
   }
 });
 
-// Customer self-profile (used by customer panel)
-router.get('/customers/me', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) return res.status(401).json({ error: 'Token required' });
-  try {
-    const payload = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
-    const [userRes, productsRes, complaintsRes, subscriptionsRes] = await Promise.all([
-      pool.query('SELECT id, name, email, phone, service_type, address, city, user_id, created_at FROM users WHERE id=$1', [payload.id]),
-      pool.query(
-        `SELECT cp.id, p.name AS product_name, p.description, cp.quantity, cp.price, (cp.quantity*cp.price) AS total, cp.created_at, cp.serial_number, cp.vendor_code
-         FROM customer_products cp JOIN products p ON p.id=cp.product_id WHERE cp.customer_id=$1 ORDER BY cp.created_at DESC`,
-        [payload.id]
-      ),
-      pool.query('SELECT * FROM complaints WHERE customer_id=$1 ORDER BY created_at DESC', [payload.id]),
-      pool.query('SELECT * FROM customer_subscriptions WHERE customer_id=$1 ORDER BY created_at DESC', [payload.id]),
-    ]);
-    res.json({ 
-      ...userRes.rows[0], 
-      products: productsRes.rows, 
-      complaints: complaintsRes.rows,
-      subscriptions: subscriptionsRes.rows 
-    });
-  } catch (err) {
-    res.status(401).json({ error: 'Invalid token' });
-  }
-});
+
 
 router.post('/products', requireAdmin, async (req, res) => {
   const { name, description, price } = req.body;
